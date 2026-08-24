@@ -25,9 +25,11 @@ public final class SmallHttpServer extends SimpleChannelInboundHandler<ByteBuf> 
 	public interface Responder {
 		/**
 		 * @param authorization the Authorization header, or an empty string
+		 * @param from who asked, for the log - a scan nobody can see is a scan nobody stops
 		 * @return status, content type and body
 		 */
-		Response respond(String method, String target, String authorization, byte[] body);
+		Response respond(String method, String target, String authorization, byte[] body,
+				String from);
 	}
 
 	public record Response(int status, String contentType, byte[] body) {
@@ -93,6 +95,13 @@ public final class SmallHttpServer extends SimpleChannelInboundHandler<ByteBuf> 
 			send(context, Response.text(413, "body too large"));
 			return;
 		}
+		// "Content-Length: -1" parses fine and then reaches new byte[-1] - which is not an
+		// IOException, so it never becomes an answer. The connection just dies with nothing
+		// in it, and whoever sent it learns more from that than from a 400.
+		if (declaredLength < 0) {
+			send(context, Response.text(400, "bad content-length"));
+			return;
+		}
 
 		int bodyStart = headerEnd + 4;
 		if (accumulated.readableBytes() - bodyStart < declaredLength) {
@@ -101,7 +110,8 @@ public final class SmallHttpServer extends SimpleChannelInboundHandler<ByteBuf> 
 
 		byte[] body = new byte[declaredLength];
 		accumulated.getBytes(bodyStart, body);
-		send(context, responder.respond(request[0], request[1], authorization, body));
+		send(context, responder.respond(request[0], request[1], authorization, body,
+				String.valueOf(context.channel().remoteAddress())));
 	}
 
 	private void send(ChannelHandlerContext context, Response response) {
@@ -123,6 +133,7 @@ public final class SmallHttpServer extends SimpleChannelInboundHandler<ByteBuf> 
 			case 400 -> "Bad Request";
 			case 401 -> "Unauthorized";
 			case 404 -> "Not Found";
+			case 405 -> "Method Not Allowed";
 			case 413 -> "Payload Too Large";
 			case 422 -> "Unprocessable Content";
 			case 431 -> "Request Header Fields Too Large";

@@ -70,6 +70,10 @@ public final class PortSharing extends ChannelInboundHandlerAdapter {
 		while (pipeline.last() != null && pipeline.last() != this) {
 			pipeline.removeLast();
 		}
+		// Minecraft's own read timeout went out with the rest of its pipeline just above, and
+		// SmallHttpServer buffers a declared body of up to 64 MB before anything authenticates.
+		// Without this, sockets that trickle bytes sit here holding that memory indefinitely.
+		pipeline.addFirst(new io.netty.handler.timeout.ReadTimeoutHandler(30));
 		pipeline.addLast(new SmallHttpServer(responder));
 		pipeline.remove(this);
 		context.fireChannelRead(message);

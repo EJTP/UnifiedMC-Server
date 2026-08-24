@@ -6,6 +6,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HashMap;
@@ -65,6 +66,29 @@ public class UnifiedMcServer {
 	private static final Path CONFIG_DIR = Path.of("config");
 
 	/**
+	 * Datapacks meant for clients, overriding a world datapack of the same name.
+	 *
+	 * The world's own datapacks go out too: the client gets the same recipes and loot tables, so
+	 * a recipe viewer shows the truth instead of vanilla's, and a copy opened in singleplayer is
+	 * the same world. They are data, never code, so nothing here can run on a client.
+	 */
+	private static final Path CLIENT_DATAPACKS = Path.of("unifiedmc/client-datapacks");
+
+	/** Textures the pack expects everyone to see. Client-side by definition. */
+	private static final Path CLIENT_RESOURCEPACKS = Path.of("unifiedmc/client-resourcepacks");
+
+	/** Shaderpacks, installed into shaderpacks/ - Iris and OptiFine both read that directory. */
+	private static final Path CLIENT_SHADERS = Path.of("unifiedmc/client-shaders");
+
+	/**
+	 * Where a pack that is a directory on disk becomes the single file a client can download.
+	 *
+	 * A manifest entry is one name and one hash; a directory is neither. Zipping it here beats
+	 * telling the admin to zip it by hand, because world/datapacks/ is full of directories.
+	 */
+	private static final Path CACHE = Path.of("unifiedmc/cache");
+
+	/**
 	 * One name per line: things clients must NOT get. Matches a jar filename in mods/ or a path
 	 * under config/.
 	 *
@@ -79,6 +103,13 @@ public class UnifiedMcServer {
 	/** Directories under config/ holding one player's own state rather than the pack's settings. */
 	private static final String[] PRIVATE_DIRS = {"jei/world/", "ftbchunks/", "ftbteams/"};
 
+	/**
+	 * The timestamp every entry of a built zip gets: mid-1980, comfortably inside the range a
+	 * zip can record in any timezone. Any fixed instant does; the file's own modification time
+	 * does not, because then copying the pack changes the hash.
+	 */
+	private static final long FIXED_ZIP_TIME = 331_214_400_000L;
+
 	/** Never ship ourselves - we are the publisher, the client has no use for us. */
 	private static final String SELF = "unifiedmc-server";
 
@@ -88,14 +119,24 @@ public class UnifiedMcServer {
 	/** A jar nobody should be able to make us hold in memory. */
 	private static final int MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 
-	/** Slow enough that guessing is pointless, short enough not to be a denial of service. */
-	private static final long FAILED_ATTEMPT_DELAY_MS = 1000;
+	/**
+	 * Wrong tokens allowed in one minute before the endpoint stops answering at all.
+	 *
+	 * Not a sleep: this runs on one of Minecraft's own event-loop threads, and parking that for a
+	 * second per wrong guess hands anyone a way to stall connections to the game. A sleep is not a
+	 * rate limit either - a thousand parallel requests all read the same timestamp, wait the same
+	 * second at the same time, and all get their guess in.
+	 */
+	private static final int MAX_FAILURES_PER_MINUTE = 10;
 
 	private byte[] adminToken;
 	/** Kept so a rescan can rebuild the manifest without re-reading the file. */
 	private Properties config;
-	private final java.util.concurrent.atomic.AtomicLong lastFailure =
-			new java.util.concurrent.atomic.AtomicLong();
+	/** Which minute the count below belongs to. */
+	private final java.util.concurrent.atomic.AtomicLong failureWindow =
+			new java.util.concurrent.atomic.AtomicLong(-1);
+	private final java.util.concurrent.atomic.AtomicInteger failures =
+			new java.util.concurrent.atomic.AtomicInteger();
 
 	/** hash -> file, for serving. Holds mods AND configs, so it must never be the manifest source. */
 	private final Map<String, Path> byHash = new HashMap<>();
@@ -105,6 +146,10 @@ public class UnifiedMcServer {
 	private final Map<String, String> configFiles = new LinkedHashMap<>();
 	/** those of them that came from client-config/ and must win over whatever is on the client */
 	private final Set<String> forcedConfig = new HashSet<>();
+	/** filename -> hash, for the three categories the client installs by name, not by path */
+	private final Map<String, String> datapacks = new LinkedHashMap<>();
+	private final Map<String, String> resourcepacks = new LinkedHashMap<>();
+	private final Map<String, String> shaders = new LinkedHashMap<>();
 	private volatile String manifest = "{}";
 
 	public UnifiedMcServer() {
@@ -129,6 +174,9 @@ public class UnifiedMcServer {
 
 		config.putIfAbsent("port", "25566");
 		config.putIfAbsent("loader", "neoforge");
+		// Empty means every interface. Set it to 127.0.0.1 and share-game-port=false when the
+		// only way in should be an ssh tunnel - and write it down, so the option is findable.
+		config.putIfAbsent("bind", "");
 
 		// Not getProperty(key, detect...): Java evaluates that argument whether the key is
 		// present or not, so a configured version would still go looking on disk - and fail
@@ -203,9 +251,25 @@ public class UnifiedMcServer {
 		}
 		manifest = String.format(
 				"{\"minecraft\":%s,\"loader\":{\"type\":%s,\"version\":%s},"
-						+ "\"mods\":[%s],\"config\":[%s]}",
+						+ "\"mods\":[%s],\"config\":[%s],"
+						+ "\"datapacks\":[%s],\"resourcepacks\":[%s],\"shaders\":[%s]}",
 				quote(config.getProperty("minecraft")), quote(config.getProperty("loader")),
-				quote(config.getProperty("loader-version")), mods, configs);
+				quote(config.getProperty("loader-version")), mods, configs,
+				entries(datapacks, "datapacks"), entries(resourcepacks, "resourcepacks"),
+				entries(shaders, "shaders"));
+	}
+
+	/** The manifest shape mods already uses, for the categories that are addressed by name. */
+	private static String entries(Map<String, String> byName, String route) {
+		StringBuilder out = new StringBuilder();
+		for (Map.Entry<String, String> file : byName.entrySet()) {
+			if (out.length() > 0) {
+				out.append(',');
+			}
+			out.append(String.format("{\"name\":%s,\"sha1\":\"%s\",\"url\":\"/%s/%s\"}",
+					quote(file.getKey()), file.getValue(), route, file.getValue()));
+		}
+		return out.toString();
 	}
 
 	/**
@@ -214,22 +278,27 @@ public class UnifiedMcServer {
 	 * about it.
 	 */
 	private SmallHttpServer.Response admin(String action, String query, String authorization,
-			byte[] body) throws IOException {
+			byte[] body, String from) throws IOException {
 		if (adminToken == null) {
 			return SmallHttpServer.Response.text(404, "no such route");
 		}
-		if (!authorised(authorization)) {
+		if (!authorised(authorization, from)) {
 			return SmallHttpServer.Response.text(401, "no");
 		}
 
 		Map<String, String> values = parseQuery(query);
 		String name = values.get("name");
-		Path target = adminTarget(values.getOrDefault("area", "client"), name);
+		String area = values.getOrDefault("area", "client");
+		// Resolved inside the arms that take a name, not here: rescan carries none, and
+		// Path.resolve(null) is a NullPointerException, which is not an IOException, which
+		// means it escapes route() and Netty answers by closing the socket. That is why
+		// rescan - the one command the documentation tells everybody to run - never worked.
 
 		switch (action) {
 			case "upload" -> {
 				String expected = values.get("sha1");
-				if (!isPlainFileName(name) || target == null || expected == null) {
+				Path target = isPlainFileName(name) ? adminTarget(area, name) : null;
+				if (target == null || expected == null) {
 					return SmallHttpServer.Response.text(400,
 							"name must be a plain .jar filename, sha1 is required");
 				}
@@ -251,7 +320,8 @@ public class UnifiedMcServer {
 				return SmallHttpServer.Response.text(200, "stored " + target);
 			}
 			case "delete" -> {
-				if (!isPlainFileName(name) || target == null) {
+				Path target = isPlainFileName(name) ? adminTarget(area, name) : null;
+				if (target == null) {
 					return SmallHttpServer.Response.text(400, "name must be a plain .jar filename");
 				}
 				boolean gone = Files.deleteIfExists(target);
@@ -264,9 +334,14 @@ public class UnifiedMcServer {
 				modFiles.clear();
 				configFiles.clear();
 				forcedConfig.clear();
+				datapacks.clear();
+				resourcepacks.clear();
+				shaders.clear();
 				publish(config);
 				return SmallHttpServer.Response.text(200,
-						modFiles.size() + " mods, " + configFiles.size() + " config files");
+						modFiles.size() + " mods, " + configFiles.size() + " config files, "
+								+ datapacks.size() + " datapacks, " + resourcepacks.size()
+								+ " resourcepacks, " + shaders.size() + " shaders");
 			}
 			default -> {
 				return SmallHttpServer.Response.text(404, "no such action");
@@ -277,30 +352,35 @@ public class UnifiedMcServer {
 	/**
 	 * Constant-time comparison: equals() returns as soon as two bytes differ, which hands the
 	 * length and every correct prefix to anyone willing to measure.
+	 *
+	 * The argument order is load-bearing - isEqual walks the first argument's length - so the
+	 * token goes first and the presented bytes second.
 	 */
-	private boolean authorised(String header) {
+	private boolean authorised(String header, String from) {
+		long minute = System.currentTimeMillis() / 60_000;
+		if (failureWindow.getAndSet(minute) != minute) {
+			failures.set(0);
+		}
+		if (failures.get() >= MAX_FAILURES_PER_MINUTE) {
+			return false;   // the window is shut; even the right token waits it out
+		}
+
 		String presented = header != null && header.startsWith("Bearer ")
 				? header.substring("Bearer ".length())
 				: "";
 		if (MessageDigest.isEqual(adminToken, presented.getBytes(StandardCharsets.UTF_8))) {
 			return true;
 		}
-		long wait = FAILED_ATTEMPT_DELAY_MS - (System.currentTimeMillis() - lastFailure.get());
-		if (wait > 0) {
-			try {
-				Thread.sleep(wait);
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-			}
+		// one line per failure, capped: a scan should be visible, not the whole log
+		if (failures.incrementAndGet() <= MAX_FAILURES_PER_MINUTE) {
+			System.err.println("[unifiedmc] rejected an admin request from " + from);
 		}
-		lastFailure.set(System.currentTimeMillis());
-		System.err.println("[unifiedmc] rejected an admin request");
 		return false;
 	}
 
 	/** The one handler both ways in share. Keeps port sharing and the own port honest. */
 	private SmallHttpServer.Response route(String method, String target, String authorization,
-			byte[] body) {
+			byte[] body, String from) {
 		int question = target.indexOf('?');
 		String path = question < 0 ? target : target.substring(0, question);
 		String query = question < 0 ? "" : target.substring(question + 1);
@@ -310,7 +390,9 @@ public class UnifiedMcServer {
 				return new SmallHttpServer.Response(200, "application/json",
 						manifest.getBytes(StandardCharsets.UTF_8));
 			}
-			if (path.startsWith("/mods/") || path.startsWith("/config/")) {
+			if (path.startsWith("/mods/") || path.startsWith("/config/")
+					|| path.startsWith("/datapacks/") || path.startsWith("/resourcepacks/")
+					|| path.startsWith("/shaders/")) {
 				String hash = path.substring(path.lastIndexOf('/') + 1);
 				Path file = byHash.get(hash);
 				if (file == null || !Files.isRegularFile(file)) {
@@ -320,10 +402,20 @@ public class UnifiedMcServer {
 						Files.readAllBytes(file));
 			}
 			if (path.startsWith("/admin/")) {
-				return admin(path.substring("/admin/".length()), query, authorization, body);
+				// A state-changing url a browser can be pointed at lands in history, in proxy
+				// logs and in whatever else records urls. POST keeps it out of all of them.
+				if (!"POST".equals(method)) {
+					return SmallHttpServer.Response.text(405, "use POST");
+				}
+				return admin(path.substring("/admin/".length()), query, authorization, body, from);
 			}
 		} catch (IOException e) {
 			return SmallHttpServer.Response.text(500, "failed: " + e);
+		} catch (RuntimeException e) {
+			// A malformed query - "?name=%zz" throws out of URLDecoder - must come back as an
+			// answer. Left to escape, Netty closes the socket and the client sees a reset with
+			// no reason in it at all.
+			return SmallHttpServer.Response.text(400, "bad request: " + e);
 		}
 		return SmallHttpServer.Response.text(404, "no such route");
 	}
@@ -378,7 +470,7 @@ public class UnifiedMcServer {
 		String ownPort = config.getProperty("port", "").trim();
 		if (!ownPort.isEmpty() && !"0".equals(ownPort)) {
 			try {
-				startOwnPort(Integer.parseInt(ownPort));
+				startOwnPort(Integer.parseInt(ownPort), config.getProperty("bind", "").trim());
 			} catch (IOException | NumberFormatException e) {
 				// Not fatal when the game port already works - and a taken port is the normal
 				// case on hosting that only allocates one.
@@ -388,8 +480,14 @@ public class UnifiedMcServer {
 		}
 	}
 
-	private void startOwnPort(int port) throws IOException {
-		HttpServer http = HttpServer.create(new InetSocketAddress(port), BACKLOG);
+	private void startOwnPort(int port, String bind) throws IOException {
+		// com.sun's server has no request timeout at all unless this is set, and its handler
+		// reads the whole declared body before anything looks at the token - so one connection
+		// sending a byte a minute holds a thread for as long as it likes.
+		System.setProperty("sun.net.httpserver.maxReqTime", "30");
+		InetSocketAddress address =
+				bind.isEmpty() ? new InetSocketAddress(port) : new InetSocketAddress(bind, port);
+		HttpServer http = HttpServer.create(address, BACKLOG);
 		http.createContext("/", exchange -> {
 			byte[] body;
 			try (var in = exchange.getRequestBody()) {
@@ -401,16 +499,19 @@ public class UnifiedMcServer {
 							+ (exchange.getRequestURI().getRawQuery() == null ? ""
 									: "?" + exchange.getRequestURI().getRawQuery()),
 					exchange.getRequestHeaders().getFirst("Authorization"),
-					body);
+					body,
+					String.valueOf(exchange.getRemoteAddress()));
 			exchange.getResponseHeaders().set("Content-Type", response.contentType());
 			exchange.sendResponseHeaders(response.status(), response.body().length);
 			try (OutputStream out = exchange.getResponseBody()) {
 				out.write(response.body());
 			}
 		});
-		http.setExecutor(null);
+		// null is a single dispatcher thread, which one slow request owns for its whole life
+		http.setExecutor(java.util.concurrent.Executors.newFixedThreadPool(4));
 		http.start();
-		System.out.println("[unifiedmc] also on port " + port);
+		System.out.println("[unifiedmc] also on "
+				+ (bind.isEmpty() ? "port " + port : bind + ":" + port));
 	}
 
 	private void scan() throws IOException {
@@ -418,8 +519,24 @@ public class UnifiedMcServer {
 		int shared = collect(MODS, skip);
 		int clientOnly = collect(CLIENT_MODS, skip);
 		int configs = collectConfig(skip);
+		// world/datapacks first, so a client-datapacks/ entry of the same name overrides it,
+		// exactly the way client-config/ overrides config/
+		collectPacks(worldDatapacks(), datapacks, skip, "pack.mcmeta");
+		collectPacks(CLIENT_DATAPACKS, datapacks, skip, "pack.mcmeta");
+		collectPacks(CLIENT_RESOURCEPACKS, resourcepacks, skip, "pack.mcmeta");
+		collectPacks(CLIENT_SHADERS, shaders, skip, "shaders");
+		pruneCache();
 		System.out.println("[unifiedmc] " + shared + " shared, " + clientOnly + " client-only, "
-				+ configs + " config files, " + skip.size() + " held back");
+				+ configs + " config files, " + datapacks.size() + " datapacks, "
+				+ resourcepacks.size() + " resourcepacks, " + shaders.size() + " shaders, "
+				+ skip.size() + " held back");
+		if (configs > 0) {
+			// Nobody reads a javadoc before starting a server. Anyone who can reach this port
+			// can download every one of those files, and a modded config/ is where tokens live.
+			System.out.println("[unifiedmc] those " + configs + " config files are downloadable"
+					+ " by anyone who can reach this port; name secrets in " + SERVER_ONLY
+					+ " (a line ending in / holds back a whole directory)");
+		}
 		if (modFiles.size() != shared + clientOnly) {
 			throw new IOException("mod list is " + modFiles.size() + " but only " + (shared + clientOnly)
 					+ " jars were collected - configs must never leak into it");
@@ -437,6 +554,13 @@ public class UnifiedMcServer {
 				if (name.startsWith(SELF) || skip.contains(name)) {
 					continue;
 				}
+				// A filename is not automatically safe just because it came off our own disk:
+				// a newline in it survives quote() and makes the manifest invalid json, which
+				// stops every client from syncing rather than only this one file.
+				if (!isPlainFileName(name)) {
+					System.out.println("[unifiedmc] skipping " + jar + " - unusable filename");
+					continue;
+				}
 				String hash = sha1(jar);
 				byHash.put(hash, jar);
 				modFiles.put(hash, name);
@@ -444,6 +568,113 @@ public class UnifiedMcServer {
 			}
 		}
 		return taken;
+	}
+
+	/**
+	 * Zips shipped by name: datapacks, resource packs and shaders.
+	 *
+	 * A pack may be a directory as well as a zip - world/datapacks/ is usually full of them -
+	 * so a directory holding {@code marker} is zipped into {@link #CACHE} and published as
+	 * {@code <name>.zip}. A directory without the marker is not a pack at all, and saying so is
+	 * more use than a manifest entry nobody can install.
+	 */
+	private void collectPacks(Path dir, Map<String, String> into, Set<String> skip, String marker)
+			throws IOException {
+		if (!Files.isDirectory(dir)) {
+			return;
+		}
+		try (DirectoryStream<Path> found = Files.newDirectoryStream(dir)) {
+			for (Path entry : found) {
+				String name = entry.getFileName().toString();
+				if (held(skip, name)) {
+					continue;
+				}
+				Path file = entry;
+				if (Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
+					if (!Files.exists(entry.resolve(marker))) {
+						System.out.println("[unifiedmc] skipping " + entry + " - no " + marker
+								+ " in it, so it is not a pack");
+						continue;
+					}
+					file = zipped(entry, CACHE);
+					name = name + ".zip";
+				} else if (!Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)
+						|| !name.toLowerCase(java.util.Locale.ROOT).endsWith(".zip")) {
+					continue;   // a readme, a symlink out of the directory, a leftover .part
+				}
+				if (!isPlainName(name)) {
+					System.out.println("[unifiedmc] skipping " + entry + " - unusable filename");
+					continue;
+				}
+				String hash = sha1(file);
+				byHash.put(hash, file);
+				into.put(name, hash);   // a later directory overrides an earlier one by name
+			}
+		}
+	}
+
+	/**
+	 * One directory, one deterministic zip named after its hash.
+	 *
+	 * Sorted entries and one fixed timestamp are the whole point: the same directory has to come
+	 * out byte-identical on every scan, or the sha1 moves and every client downloads a datapack
+	 * it already has.
+	 */
+	static Path zipped(Path dir, Path cache) throws IOException {
+		Files.createDirectories(cache);
+		Path temporary = cache.resolve(sha1(dir.toString().getBytes(StandardCharsets.UTF_8))
+				+ ".part");
+		List<Path> files;
+		try (Stream<Path> walk = Files.walk(dir)) {
+			files = walk.filter(f -> Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS)).sorted()
+					.toList();
+		}
+		try (java.util.zip.ZipOutputStream zip =
+				new java.util.zip.ZipOutputStream(Files.newOutputStream(temporary))) {
+			for (Path file : files) {
+				java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(
+						dir.relativize(file).toString().replace('\\', '/'));
+				entry.setTime(FIXED_ZIP_TIME);
+				zip.putNextEntry(entry);
+				Files.copy(file, zip);
+				zip.closeEntry();
+			}
+		}
+		Path target = cache.resolve(sha1(temporary) + ".zip");
+		Files.move(temporary, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+		return target;
+	}
+
+	/** Zips we built for directories that have since changed or gone would pile up forever. */
+	private void pruneCache() throws IOException {
+		if (!Files.isDirectory(CACHE)) {
+			return;
+		}
+		try (DirectoryStream<Path> found = Files.newDirectoryStream(CACHE)) {
+			for (Path file : found) {
+				String name = file.getFileName().toString();
+				int dot = name.lastIndexOf('.');
+				if (!byHash.containsKey(dot > 0 ? name.substring(0, dot) : name)) {
+					Files.deleteIfExists(file);
+				}
+			}
+		}
+	}
+
+	/** The world directory is named in server.properties, and renaming it is common enough. */
+	static Path worldDatapacks() {
+		String level = "world";
+		Path file = Path.of("server.properties");
+		if (Files.isRegularFile(file)) {
+			Properties server = new Properties();
+			try (var in = Files.newInputStream(file)) {
+				server.load(in);
+				level = server.getProperty("level-name", level).trim();
+			} catch (IOException | RuntimeException e) {
+				level = "world";   // unreadable or malformed: the default is still the usual name
+			}
+		}
+		return Path.of(level.isEmpty() ? "world" : level, "datapacks");
 	}
 
 	private int collectConfig(Set<String> skip) throws IOException {
@@ -459,20 +690,40 @@ public class UnifiedMcServer {
 			return paths;
 		}
 		try (Stream<Path> walk = Files.walk(CLIENT_CONFIG)) {
-			walk.filter(Files::isRegularFile).forEach(file ->
+			walk.filter(f -> Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS)).forEach(file ->
 					paths.add(CLIENT_CONFIG.relativize(file).toString().replace('\\', '/')));
 		}
 		return paths;
+	}
+
+	/**
+	 * Whether server-only.txt holds this path back.
+	 *
+	 * A directory has to be nameable: config/ is where mods keep webhook urls and api tokens,
+	 * they keep them in a directory of their own, and an exact-string match cannot hold back
+	 * "dcintegration/" at all.
+	 */
+	static boolean held(Set<String> skip, String relative) {
+		for (String entry : skip) {
+			String name = entry.endsWith("/") ? entry.substring(0, entry.length() - 1) : entry;
+			if (relative.equals(name) || relative.startsWith(name + "/")) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private void gatherConfig(Path root, Set<String> skip) throws IOException {
 		if (!Files.isDirectory(root)) {
 			return;
 		}
+		// NOFOLLOW_LINKS: walk() does not follow directory links, but isRegularFile does, so
+		// "config/x -> /etc/passwd" would otherwise be an unauthenticated download
 		try (Stream<Path> walk = Files.walk(root)) {
-			for (Path file : (Iterable<Path>) walk.filter(Files::isRegularFile)::iterator) {
+			for (Path file : (Iterable<Path>) walk
+					.filter(f -> Files.isRegularFile(f, LinkOption.NOFOLLOW_LINKS))::iterator) {
 				String relative = root.relativize(file).toString().replace('\\', '/');
-				if (relative.equals(OUR_CONFIG) || skip.contains(relative)
+				if (relative.equals(OUR_CONFIG) || held(skip, relative)
 						|| skip.contains(file.getFileName().toString())
 						|| isPrivate(relative)) {
 					continue;
@@ -518,6 +769,9 @@ public class UnifiedMcServer {
 	private static void prepareLayout() throws IOException {
 		Files.createDirectories(CLIENT_MODS);
 		Files.createDirectories(CLIENT_CONFIG);
+		Files.createDirectories(CLIENT_DATAPACKS);
+		Files.createDirectories(CLIENT_RESOURCEPACKS);
+		Files.createDirectories(CLIENT_SHADERS);
 		if (!Files.exists(SERVER_ONLY)) {
 			Files.write(SERVER_ONLY, List.of(
 					"# One jar filename per line: mods this server loads but clients must NOT get.",
@@ -550,7 +804,7 @@ public class UnifiedMcServer {
 	 * The caller is on the network. Anything with a separator, a parent reference or a drive
 	 * letter is refused before it can reach the filesystem at all.
 	 */
-	static boolean isPlainFileName(String name) {
+	static boolean isPlainName(String name) {
 		return name != null
 				&& !name.isEmpty()
 				&& name.length() <= 200
@@ -559,7 +813,14 @@ public class UnifiedMcServer {
 				&& name.indexOf('\0') < 0
 				&& name.indexOf(':') < 0
 				&& !name.startsWith(".")
-				&& name.endsWith(".jar");
+				// a newline would come through quote() unescaped and make the manifest invalid
+				// json - which breaks sync for every client, not just for whoever sent it
+				&& name.codePoints().noneMatch(Character::isISOControl);
+	}
+
+	/** The same, for the one place that may only ever be handed a mod: /admin/upload. */
+	static boolean isPlainFileName(String name) {
+		return isPlainName(name) && name.endsWith(".jar");
 	}
 
 	/** Which directory a request may write to. Never mods/ - that is what a restart is for. */
@@ -627,6 +888,24 @@ public class UnifiedMcServer {
 		assert !isPlainFileName("notajar.txt");
 		assert !isPlainFileName("");
 		assert !isPlainFileName(null);
+		// a raw newline survives quote() and turns the manifest into invalid json, which breaks
+		// syncing for every client on the server rather than only for whoever sent it
+		assert !isPlainFileName("evil\n.jar");
+		assert !isPlainFileName("evil\r.jar");
+		assert !isPlainFileName("evil\u0000.jar");
+		// and a real jar keeps every character real jars have
+		assert isPlainFileName("Xaero's Minimap [1.21.1].jar");
+		assert isPlainFileName("journeymap-neoforge-1.21.1-6.0.0.jar");
+
+		// server-only.txt has to be able to hold back a directory: an exact match cannot, and
+		// a directory of secrets is exactly what a modded config/ looks like
+		Set<String> skip = Set.of("dcintegration/", "ftbbackups2");
+		assert held(skip, "dcintegration/config.toml");
+		assert held(skip, "dcintegration");
+		assert held(skip, "ftbbackups2/token.txt");
+		assert !held(skip, "dcintegrations-other/x.toml");
+		assert !held(skip, "create-common.toml");
+		assert !held(Set.of(), "anything");
 
 		// Telling the two protocols apart is the one thing that must never be wrong: a false
 		// positive breaks every join, a false negative breaks every download.
@@ -640,6 +919,56 @@ public class UnifiedMcServer {
 		assert !PortSharing.looksLikeHttp(new byte[] {(byte) 0xfe, 0x01, 0x00, 0x00});
 		assert !PortSharing.looksLikeHttp(new byte[] {0x47});   // too short to decide
 		assert !PortSharing.looksLikeHttp(new byte[0]);
+
+		// the zip and resource pack names the new categories publish, held to the same rules
+		assert isPlainName("Nice Pack.zip");
+		assert !isPlainName("../world/level.dat");
+		assert !isPlainName("sub/pack.zip");
+		assert !isPlainName("evil\n.zip");
+		assert !isPlainName(".hidden");
+		assert !isPlainName(null);
+		assert !isPlainFileName("pack.zip");   // /admin/upload still takes jars only
+		assert "world/datapacks".equals(worldDatapacks().toString().replace('\\', '/'))
+				: worldDatapacks();
+
+		checkZipping();
 		System.out.println("self-check ok");
+	}
+
+	/** A directory has to zip to the same bytes every scan, or clients re-download it forever. */
+	private static void checkZipping() {
+		Path root = null;
+		try {
+			root = Files.createTempDirectory("unifiedmc-selfcheck");
+			Path pack = Files.createDirectories(root.resolve("Nice Pack/data/x/recipe"));
+			Files.writeString(root.resolve("Nice Pack/pack.mcmeta"), "{\"pack\":{}}");
+			Files.writeString(pack.resolve("a.json"), "{}");
+			Path source = root.resolve("Nice Pack");
+
+			Path first = zipped(source, root.resolve("one"));
+			Path second = zipped(source, root.resolve("two"));
+			assert first.getFileName().equals(second.getFileName()) : first + " vs " + second;
+			assert first.getFileName().toString().length() == 44 : first;   // 40 hex + ".zip"
+			try (var zip = new java.util.zip.ZipFile(first.toFile())) {
+				// relative entries, forward slashes: what the client unpacks must land inside
+				// the datapack, not somewhere it names itself
+				assert zip.getEntry("pack.mcmeta") != null;
+				assert zip.getEntry("data/x/recipe/a.json") != null;
+				assert zip.size() == 2 : zip.size();
+			}
+		} catch (IOException e) {
+			throw new AssertionError(e);
+		} finally {
+			if (root != null) {
+				try (Stream<Path> walk = Files.walk(root)) {
+					for (Path file : (Iterable<Path>) walk
+							.sorted(java.util.Comparator.reverseOrder())::iterator) {
+						Files.deleteIfExists(file);
+					}
+				} catch (IOException ignored) {
+					// a leftover temp directory is the operating system's problem, not ours
+				}
+			}
+		}
 	}
 }
