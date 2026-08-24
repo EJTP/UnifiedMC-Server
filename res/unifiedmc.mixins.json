@@ -1,0 +1,12 @@
+{
+	"required": false,
+	"minVersion": "0.8",
+	"package": "dev.unifiedmc.server.mixin",
+	"compatibilityLevel": "JAVA_21",
+	"mixins": [
+		"ChannelInitializerMixin"
+	],
+	"injectors": {
+		"defaultRequire": 0
+	}
+}

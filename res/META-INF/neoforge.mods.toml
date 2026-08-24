@@ -1,0 +1,14 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "MIT"
+
+[[mods]]
+modId = "unifiedmc"
+version = "0.1.0"
+displayName = "UnifiedMC Server"
+description = "Serves this server's mods to UnifiedMC clients."
+
+# Optional on purpose: if a Minecraft update moves the class this targets, the mixin does not
+# apply and the mod falls back to its own port - rather than refusing to start the server.
+[[mixins]]
+config = "unifiedmc.mixins.json"
