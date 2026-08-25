@@ -4,9 +4,9 @@ license = "MIT"
 
 [[mods]]
 modId = "unifiedmc"
-version = "0.1.0"
+version = "0.2.0"
 displayName = "UnifiedMC Server"
-description = "Serves this server's mods to UnifiedMC clients."
+description = "Serves this server's mods, configs, datapacks, resource packs and shaders to UnifiedMC clients."
 
 # Optional on purpose: if a Minecraft update moves the class this targets, the mixin does not
 # apply and the mod falls back to its own port - rather than refusing to start the server.

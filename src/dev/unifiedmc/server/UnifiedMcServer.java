@@ -21,7 +21,6 @@ import java.util.stream.Stream;
 import com.sun.net.httpserver.HttpServer;
 import dev.unifiedmc.server.net.PortSharing;
 import dev.unifiedmc.server.net.SmallHttpServer;
-import net.neoforged.fml.common.Mod;
 
 /**
  * Serves this server's own mods to UnifiedMC clients.
@@ -29,12 +28,11 @@ import net.neoforged.fml.common.Mod;
  * The server is both the source of truth and the CDN: no Modrinth, no CurseForge, no guessing
  * which project a jar came from. Whatever sits in mods/ is what the client gets.
  *
- * Deliberately touches no Minecraft class - only the {@code @Mod} annotation and the JDK. That is
- * what makes it portable: a client mod is welded to one Minecraft version through mappings and
- * mixins, this one compiles against a single jar and moves to Fabric or a new version almost
- * unchanged.
+ * Deliberately touches no Minecraft class, and since the loader entry points moved out of it, no
+ * loader class either - only the JDK. That is what makes it portable: a client mod is welded to
+ * one Minecraft version through mappings and mixins, this one is the same class on every loader,
+ * started by a different three-line entry point each time.
  */
-@Mod("unifiedmc")
 public class UnifiedMcServer {
 	private static final String CONFIG = "config/unifiedmc.properties";
 	private static final String OUR_CONFIG = "unifiedmc.properties";
@@ -151,6 +149,33 @@ public class UnifiedMcServer {
 	private final Map<String, String> resourcepacks = new LinkedHashMap<>();
 	private final Map<String, String> shaders = new LinkedHashMap<>();
 	private volatile String manifest = "{}";
+
+	/**
+	 * Start the publisher, once, whichever loader got here first.
+	 *
+	 * Every loader entry point calls this. Guarded because a jar carrying descriptors for more
+	 * than one of them can, on a loader that reads two of those, be asked to start twice - and
+	 * the second attempt would fail on a port that is already bound and look like a real fault.
+	 */
+	private static volatile UnifiedMcServer running;
+
+	/**
+	 * Whether this loader can put the sniffer in front of Minecraft's own decoders.
+	 *
+	 * The mixin that does it names its target class outright, and that name is Mojang's - which
+	 * is what NeoForge and Forge run with. Fabric runs on intermediary names, where the same
+	 * string matches nothing, so there the game port is not ours to share. The entry point knows
+	 * which loader it is; nothing else here can find out.
+	 */
+	private static volatile boolean canShareGamePort = true;
+
+	public static synchronized void boot(boolean sharesGamePort) {
+		if (running != null) {
+			return;
+		}
+		canShareGamePort = sharesGamePort;
+		running = new UnifiedMcServer();
+	}
 
 	public UnifiedMcServer() {
 		try {
@@ -459,10 +484,16 @@ public class UnifiedMcServer {
 		// The game port answers this too, through the mixin. Set before anything can connect.
 		sharedResponder = this::route;
 
-		boolean shared = "true".equalsIgnoreCase(config.getProperty("share-game-port", "true"));
+		boolean shared = canShareGamePort
+				&& "true".equalsIgnoreCase(config.getProperty("share-game-port", "true"));
 		if (shared) {
 			System.out.println("[unifiedmc] publishing on the game port"
 					+ (adminToken != null ? ", remote control enabled" : ""));
+		} else if (!canShareGamePort) {
+			// Said plainly, because it decides whether this works on hosting that hands out one
+			// port: there, without the game port, there is nowhere else to answer.
+			System.out.println("[unifiedmc] this loader cannot share the game port; "
+					+ "clients reach the manifest on the port below");
 		}
 
 		// The own port stays available: a proxy in front of the game port may not pass anything

@@ -13,15 +13,27 @@ the client gets.
 
 ## Platforms
 
-NeoForge today. Fabric, Paper and Spigot are meant to follow — the mod deliberately touches
-no Minecraft class beyond the `@Mod` annotation, so a port is mostly a different entry point
-and a different way to install the connection sniffer, not a rewrite. Not done yet.
+| Loader | Runs | Shares the game port |
+|---|---|---|
+| NeoForge | yes | yes |
+| Fabric | yes | yes |
+| Quilt | yes, it loads the Fabric side | yes |
+| Forge | not yet | - |
+
+One jar for all of them. Each loader reads only its own descriptor and ignores the rest, and the
+part that does the work is the same class everywhere - it touches no Minecraft class at all, only
+the JDK. What differs is a three-line entry point, and which name the port-sharing mixin has to
+call Minecraft's connection listener by: Mojang's on NeoForge, intermediary on Fabric. Both are
+optional, so a Minecraft update that moves either one costs the shared port, not the server.
+
+Forge is the one left. Its `@Mod` lives in a different package, and on versions before 1.20.2 it
+runs with SRG names - a third name for the same class rather than just a third entry point.
 
 ## Install
 
 ```sh
 sh build.sh                                   # needs a JDK 21 and curl
-cp unifiedmc-server-0.1.0.jar /path/to/server/mods/
+cp unifiedmc-server.jar /path/to/server/mods/
 ```
 
 Restart. It creates its directories, writes `config/unifiedmc.properties` and logs what it

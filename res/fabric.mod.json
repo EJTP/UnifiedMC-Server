@@ -1,0 +1,21 @@
+{
+	"schemaVersion": 1,
+	"id": "unifiedmc",
+	"version": "0.2.0",
+	"name": "UnifiedMC Server",
+	"description": "Serves this server's mods, configs, datapacks, resource packs and shaders to UnifiedMC clients.",
+	"license": "MIT",
+	"environment": "server",
+	"entrypoints": {
+		"server": [
+			"dev.unifiedmc.server.loader.FabricEntry"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.15.0",
+		"java": ">=21"
+	},
+	"mixins": [
+		"unifiedmc.fabric.mixins.json"
+	]
+}
