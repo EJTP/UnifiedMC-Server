@@ -4,10 +4,8 @@ import dev.unifiedmc.server.UnifiedMcServer;
 import net.fabricmc.api.DedicatedServerModInitializer;
 
 /**
- * The Fabric way in, and Quilt's too - Quilt loads a Fabric mod as it is.
- *
- * DedicatedServerModInitializer rather than ModInitializer: there is nothing here for a client,
- * and a mod that announces itself as server-only is one a client never has to be given.
+ * The Fabric way in, and Quilt's too. DedicatedServerModInitializer, because there is nothing
+ * here for a client.
  */
 public class FabricEntry implements DedicatedServerModInitializer {
 	@Override

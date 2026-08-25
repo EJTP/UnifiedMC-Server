@@ -129,6 +129,14 @@ here would be ceremony. `build.sh` fetches Netty, FancyModLoader and Mixin into 
 for the compile only, then runs the self-check with assertions on and packs the jar. CI runs
 exactly that script.
 
+## How this was made
+
+The backend is mine. Most of the rest was written with AI, across a lot of long sessions, and I
+would rather say so plainly than have somebody work it out from the commit history.
+
+It works, and it can be better. If you want to fix something, add a loader, catch a case I did
+not think of, or tell me where this is wrong: issues and pull requests are both welcome.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

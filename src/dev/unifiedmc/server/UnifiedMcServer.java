@@ -23,15 +23,11 @@ import dev.unifiedmc.server.net.PortSharing;
 import dev.unifiedmc.server.net.SmallHttpServer;
 
 /**
- * Serves this server's own mods to UnifiedMC clients.
+ * Serves this server's own mods to UnifiedMC clients: whatever sits in mods/ is what the client
+ * gets, hashed and served from here.
  *
- * The server is both the source of truth and the CDN: no Modrinth, no CurseForge, no guessing
- * which project a jar came from. Whatever sits in mods/ is what the client gets.
- *
- * Deliberately touches no Minecraft class, and since the loader entry points moved out of it, no
- * loader class either - only the JDK. That is what makes it portable: a client mod is welded to
- * one Minecraft version through mappings and mixins, this one is the same class on every loader,
- * started by a different three-line entry point each time.
+ * Touches no Minecraft class and no loader class - only the JDK. That is what makes it the same
+ * class on every loader, started by a different entry point each time.
  */
 public class UnifiedMcServer {
 	private static final String CONFIG = "config/unifiedmc.properties";
@@ -41,35 +37,22 @@ public class UnifiedMcServer {
 	/** Loaded by this server and also sent to clients: the shared pack. */
 	private static final Path MODS = Path.of("mods");
 
-	/**
-	 * Sent to clients and never loaded here.
-	 *
-	 * A client mod in mods/ is how a NeoForge server dies on startup, so shaders, minimaps and
-	 * anything else client-only lives in its own directory that the loader does not scan. Drop a
-	 * jar in, restart, done - that is the whole "define which client mods are needed" mechanism.
-	 */
+		/**
+		 * Sent to clients and never loaded here. A client mod in mods/ is how a server dies on
+		 * startup, so shaders and minimaps live where the loader does not scan.
+		 */
 	private static final Path CLIENT_MODS = Path.of("unifiedmc/client");
 
-	/**
-	 * Config that overrides what config/ says, for files where the two sides legitimately differ.
-	 *
-	 * A client mod never ran on this server, so its config here is whatever default got written -
-	 * FancyMenu's, for instance, has no TitleScreen entry, because nothing ever customised one.
-	 * Same names, different content, and shipping the server's copy gives every player the
-	 * default menu.
-	 */
+		/**
+		 * Config that overrides config/, for files where the two sides legitimately differ: a client
+		 * mod never ran here, so its config is whatever default got written.
+		 */
 	private static final Path CLIENT_CONFIG = Path.of("unifiedmc/client-config");
 
 	/** Modpacks that need matching configs break without this; the client gets them too. */
 	private static final Path CONFIG_DIR = Path.of("config");
 
-	/**
-	 * Datapacks meant for clients, overriding a world datapack of the same name.
-	 *
-	 * The world's own datapacks go out too: the client gets the same recipes and loot tables, so
-	 * a recipe viewer shows the truth instead of vanilla's, and a copy opened in singleplayer is
-	 * the same world. They are data, never code, so nothing here can run on a client.
-	 */
+		/** Datapacks meant for clients, overriding a world datapack of the same name. */
 	private static final Path CLIENT_DATAPACKS = Path.of("unifiedmc/client-datapacks");
 
 	/** Textures the pack expects everyone to see. Client-side by definition. */
@@ -78,21 +61,10 @@ public class UnifiedMcServer {
 	/** Shaderpacks, installed into shaderpacks/ - Iris and OptiFine both read that directory. */
 	private static final Path CLIENT_SHADERS = Path.of("unifiedmc/client-shaders");
 
-	/**
-	 * Where a pack that is a directory on disk becomes the single file a client can download.
-	 *
-	 * A manifest entry is one name and one hash; a directory is neither. Zipping it here beats
-	 * telling the admin to zip it by hand, because world/datapacks/ is full of directories.
-	 */
+		/** Where a pack that is a directory becomes the single file a client can download. */
 	private static final Path CACHE = Path.of("unifiedmc/cache");
 
-	/**
-	 * One name per line: things clients must NOT get. Matches a jar filename in mods/ or a path
-	 * under config/.
-	 *
-	 * config/ becomes readable by anyone who can reach this port, so a webhook url or an api token
-	 * in there belongs on this list.
-	 */
+		/** One name per line: things clients must NOT get. A line ending in / holds back a directory. */
 	private static final Path SERVER_ONLY = Path.of("unifiedmc/server-only.txt");
 
 	/** Backups and per-world state are not configuration; nobody else has any use for them. */
@@ -101,11 +73,7 @@ public class UnifiedMcServer {
 	/** Directories under config/ holding one player's own state rather than the pack's settings. */
 	private static final String[] PRIVATE_DIRS = {"jei/world/", "ftbchunks/", "ftbteams/"};
 
-	/**
-	 * The timestamp every entry of a built zip gets: mid-1980, comfortably inside the range a
-	 * zip can record in any timezone. Any fixed instant does; the file's own modification time
-	 * does not, because then copying the pack changes the hash.
-	 */
+		/** The timestamp every entry of a built zip gets, so the same directory hashes the same. */
 	private static final long FIXED_ZIP_TIME = 331_214_400_000L;
 
 	/** Never ship ourselves - we are the publisher, the client has no use for us. */
@@ -117,14 +85,10 @@ public class UnifiedMcServer {
 	/** A jar nobody should be able to make us hold in memory. */
 	private static final int MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 
-	/**
-	 * Wrong tokens allowed in one minute before the endpoint stops answering at all.
-	 *
-	 * Not a sleep: this runs on one of Minecraft's own event-loop threads, and parking that for a
-	 * second per wrong guess hands anyone a way to stall connections to the game. A sleep is not a
-	 * rate limit either - a thousand parallel requests all read the same timestamp, wait the same
-	 * second at the same time, and all get their guess in.
-	 */
+		/**
+		 * Wrong tokens allowed in one minute before the endpoint stops answering. Not a sleep: that
+		 * ties up a thread, and enough of them are a denial of service in themselves.
+		 */
 	private static final int MAX_FAILURES_PER_MINUTE = 10;
 
 	private byte[] adminToken;
@@ -150,23 +114,16 @@ public class UnifiedMcServer {
 	private final Map<String, String> shaders = new LinkedHashMap<>();
 	private volatile String manifest = "{}";
 
-	/**
-	 * Start the publisher, once, whichever loader got here first.
-	 *
-	 * Every loader entry point calls this. Guarded because a jar carrying descriptors for more
-	 * than one of them can, on a loader that reads two of those, be asked to start twice - and
-	 * the second attempt would fail on a port that is already bound and look like a real fault.
-	 */
+		/**
+		 * Start the publisher, once, whichever loader got here first. Guarded because one jar carries
+		 * every descriptor.
+		 */
 	private static volatile UnifiedMcServer running;
 
-	/**
-	 * Whether this loader can put the sniffer in front of Minecraft's own decoders.
-	 *
-	 * The mixin that does it names its target class outright, and that name is Mojang's - which
-	 * is what NeoForge and Forge run with. Fabric runs on intermediary names, where the same
-	 * string matches nothing, so there the game port is not ours to share. The entry point knows
-	 * which loader it is; nothing else here can find out.
-	 */
+		/**
+		 * Whether this loader can put the sniffer in front of Minecraft's own decoders. The entry
+		 * point knows which loader it is; nothing else here can find out.
+		 */
 	private static volatile boolean canShareGamePort = true;
 
 	public static synchronized void boot(boolean sharesGamePort) {
@@ -297,11 +254,7 @@ public class UnifiedMcServer {
 		return out.toString();
 	}
 
-	/**
-	 * Everything behind /admin/. Off unless a token is configured - not a default token, not a
-	 * warning, absent. A write endpoint that is on by default is on for everyone who never read
-	 * about it.
-	 */
+		/** Everything behind /admin/. Off unless a token is configured - absent, not defaulted. */
 	private SmallHttpServer.Response admin(String action, String query, String authorization,
 			byte[] body, String from) throws IOException {
 		if (adminToken == null) {
@@ -374,13 +327,10 @@ public class UnifiedMcServer {
 		}
 	}
 
-	/**
-	 * Constant-time comparison: equals() returns as soon as two bytes differ, which hands the
-	 * length and every correct prefix to anyone willing to measure.
-	 *
-	 * The argument order is load-bearing - isEqual walks the first argument's length - so the
-	 * token goes first and the presented bytes second.
-	 */
+		/**
+		 * Constant-time comparison. equals() returns as soon as two bytes differ, which hands the
+		 * length and a byte at a time to anyone timing it.
+		 */
 	private boolean authorised(String header, String from) {
 		long minute = System.currentTimeMillis() / 60_000;
 		if (failureWindow.getAndSet(minute) != minute) {
@@ -448,14 +398,10 @@ public class UnifiedMcServer {
 	/** Set once the publisher is ready. The routing is shared; the handler is not. */
 	private static volatile SmallHttpServer.Responder sharedResponder;
 
-	/**
-	 * A fresh handler per connection.
-	 *
-	 * PortSharing keeps state - it removes itself once it has decided - so one instance cannot
-	 * be in two pipelines. Netty says so plainly, and marking it @Sharable to quiet that down
-	 * would be answering the wrong question.
-	 */
-	/** Complain once, not once per connection - a broken sniffer would otherwise fill the log. */
+		/**
+		 * A fresh handler per connection. PortSharing keeps state - it removes itself once it has
+		 * decided - so one shared instance would decide once for everybody.
+		 */
 	private static final java.util.concurrent.atomic.AtomicBoolean SNIFFER_REPORTED =
 			new java.util.concurrent.atomic.AtomicBoolean();
 
@@ -601,14 +547,10 @@ public class UnifiedMcServer {
 		return taken;
 	}
 
-	/**
-	 * Zips shipped by name: datapacks, resource packs and shaders.
-	 *
-	 * A pack may be a directory as well as a zip - world/datapacks/ is usually full of them -
-	 * so a directory holding {@code marker} is zipped into {@link #CACHE} and published as
-	 * {@code <name>.zip}. A directory without the marker is not a pack at all, and saying so is
-	 * more use than a manifest entry nobody can install.
-	 */
+		/**
+		 * Zips shipped by name: datapacks, resource packs and shaders. A pack may be a directory on
+		 * disk, and a manifest entry is one file with one hash - so a directory is zipped first.
+		 */
 	private void collectPacks(Path dir, Map<String, String> into, Set<String> skip, String marker)
 			throws IOException {
 		if (!Files.isDirectory(dir)) {
@@ -644,13 +586,10 @@ public class UnifiedMcServer {
 		}
 	}
 
-	/**
-	 * One directory, one deterministic zip named after its hash.
-	 *
-	 * Sorted entries and one fixed timestamp are the whole point: the same directory has to come
-	 * out byte-identical on every scan, or the sha1 moves and every client downloads a datapack
-	 * it already has.
-	 */
+		/**
+		 * One directory, one deterministic zip named after its hash. Sorted entries and one fixed
+		 * timestamp, so the same directory always hashes the same.
+		 */
 	static Path zipped(Path dir, Path cache) throws IOException {
 		Files.createDirectories(cache);
 		Path temporary = cache.resolve(sha1(dir.toString().getBytes(StandardCharsets.UTF_8))
@@ -727,13 +666,10 @@ public class UnifiedMcServer {
 		return paths;
 	}
 
-	/**
-	 * Whether server-only.txt holds this path back.
-	 *
-	 * A directory has to be nameable: config/ is where mods keep webhook urls and api tokens,
-	 * they keep them in a directory of their own, and an exact-string match cannot hold back
-	 * "dcintegration/" at all.
-	 */
+		/**
+		 * Whether server-only.txt holds this path back. A directory has to be nameable, so a line
+		 * ending in / holds back everything under it.
+		 */
 	static boolean held(Set<String> skip, String relative) {
 		for (String entry : skip) {
 			String name = entry.endsWith("/") ? entry.substring(0, entry.length() - 1) : entry;
@@ -829,12 +765,9 @@ public class UnifiedMcServer {
 		}
 	}
 
-	/**
-	 * A name that addresses a file, never one that builds a path.
-	 *
-	 * The caller is on the network. Anything with a separator, a parent reference or a drive
-	 * letter is refused before it can reach the filesystem at all.
-	 */
+		/**
+		 * A name that addresses a file, never one that builds a path. The caller is on the network.
+		 */
 	static boolean isPlainName(String name) {
 		return name != null
 				&& !name.isEmpty()

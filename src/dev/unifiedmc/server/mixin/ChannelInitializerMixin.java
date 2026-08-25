@@ -11,14 +11,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * Puts the protocol sniffer at the front of every incoming connection.
  *
- * The target is Minecraft's anonymous ChannelInitializer, addressed by name because that is
- * all a mixin needs - and the method being injected into, {@code initChannel(Channel)}, is
- * Netty's signature rather than Minecraft's. That is what keeps this mod compilable against
- * Netty and the mixin annotations alone, with no Minecraft on the compile classpath.
- *
- * NeoForge runs with Mojang's own names, so the target string is stable across builds. It is
- * still a name in a string: if a Minecraft update moves that class, the mixin fails to apply
- * and the mod falls back to its own port rather than taking the server down.
+ * The target is addressed by name, and {@code initChannel} is Netty's signature - which is what
+ * keeps this compilable without Minecraft on the classpath. {@code require = 0}, so a name that
+ * moves costs the shared port rather than the server.
  */
 @Mixin(targets = "net.minecraft.server.network.ServerConnectionListener$1", remap = false)
 public class ChannelInitializerMixin {

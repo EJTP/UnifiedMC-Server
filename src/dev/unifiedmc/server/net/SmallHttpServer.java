@@ -9,11 +9,8 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 
 /**
- * Just enough HTTP to serve files, written by hand rather than pulled in.
- *
- * Netty ships a full HTTP codec, but it is not on a Minecraft server's classpath and bundling
- * it to answer three routes is not a trade worth making. This handles one request per
- * connection and closes - which is what a download client does anyway.
+ * Just enough HTTP to serve files, by hand rather than pulled in. A dependency in a server mod
+ * ends up on every player's classpath.
  */
 public final class SmallHttpServer extends SimpleChannelInboundHandler<ByteBuf> {
 	/** A request line and headers past this is not a request we want to parse. */

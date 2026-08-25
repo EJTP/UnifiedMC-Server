@@ -10,17 +10,8 @@ import io.netty.channel.ChannelPipeline;
 /**
  * Answers HTTP on the port Minecraft is already listening on.
  *
- * A game server usually gets one allocated port. Asking an admin for a second one - and every
- * player to type it in - is not a rough edge; it makes this unusable on hosting that does not
- * hand out spare ports at all.
- *
- * The two protocols are distinguishable at the first byte. Minecraft frames every packet with
- * a VarInt length then a packet id, so a handshake starts with a small length and 0x00. HTTP
- * starts with a verb: "GET " would read as length 71, packet id 69 - an id that does not exist
- * in the handshake state, so there is nothing to confuse it with.
- *
- * This handler sits in front of Minecraft's decoders, looks once, and either removes itself -
- * leaving the pipeline exactly as it was - or takes the connection over.
+ * Hosting usually gives one port. The two protocols are told apart at the first four bytes and
+ * cannot be confused; the sniffer looks once and removes itself.
  */
 public final class PortSharing extends ChannelInboundHandlerAdapter {
 	/** Enough to tell a verb from a packet length. */
