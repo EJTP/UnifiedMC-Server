@@ -714,6 +714,15 @@ public class UnifiedMcServer {
 				return true;
 			}
 		}
+		// A name beginning with a dot is a mod's own state next to its config - euphoria_patcher
+		// writes .data.json, others write caches and locks. Windows marks such files hidden, and
+		// a client cannot write over a hidden file, so shipping them fails a launch over a file
+		// nobody wanted delivered in the first place.
+		for (String part : lower.split("/")) {
+			if (part.startsWith(".")) {
+				return true;
+			}
+		}
 		return false;
 	}
 
@@ -844,6 +853,10 @@ public class UnifiedMcServer {
 
 		// a name addresses a file; it must never be able to build a path
 		assert isPlainFileName("sodium.jar");
+		assert isPrivate(".data.json") : "a dot-file is state, not config";
+		assert isPrivate("euphoria_patcher/.data.json") : "including one in a subdirectory";
+		assert !isPrivate("create-common.toml") : "an ordinary config still ships";
+		assert !isPrivate("euphoria_patcher/settings.json") : "and so does one in a subdirectory";
 		assert !isPlainFileName("../../server.properties");
 		assert !isPlainFileName("sub/dir.jar");
 		assert !isPlainFileName("sub\\dir.jar");
